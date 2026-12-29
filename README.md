@@ -11,10 +11,11 @@ seek and change speed.
 
 ## Features
 
-- A player under each finished assistant reply: play / pause, seek bar, elapsed and total time.
+- A player under each finished assistant reply in regular and project chats, with play / pause,
+  a seek bar, elapsed and total time.
 - Speed: 1×, 1.25×, 1.5×, 1.75×, 2× — one setting for all replies, remembered.
-- Audio is fetched only when you click Play, then kept for the life of the tab: playing it again
-  plays at once.
+- Audio is fetched only when you click Play and starts playing while it downloads, so long replies
+  start at once too; it is then kept for the life of the tab: playing it again plays at once.
 - ChatGPT's own **Read aloud** button plays and pauses the player of its reply.
 - Starting one reply pauses any other. Media keys (play/pause, ±10 s) work.
 - Download the reply as MP3.
@@ -75,6 +76,10 @@ git clone https://github.com/iliyasone/chatgpt-voice-player
 ```
 
 No build step and no dependencies: plain Manifest V3 JavaScript and CSS.
+
+The optional browser test uses Node, Playwright with Chromium, and FFmpeg.
+Run `node tests/project-replies.cjs` to check a project conversation with a
+fresh profile, simulated ChatGPT responses and a silent MP3.
 
 ## License
 

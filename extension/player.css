@@ -59,7 +59,8 @@
   width: 34px;
 }
 
-.cvp-player:not([data-state="ready"]) .cvp-download {
+.cvp-player:not([data-state="ready"]) .cvp-download,
+.cvp-download:not([href]) {
   display: none !important;
 }
 

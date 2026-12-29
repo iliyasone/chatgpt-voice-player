@@ -80,9 +80,7 @@ async function synthesize(conversationId, messageId) {
     } catch {}
     throw new Error(`Read Aloud failed (${response.status})${detail ? ": " + detail : ""}`);
   }
-  const blob = await response.blob();
-  if (!blob.size) throw new Error("Read Aloud returned no audio");
-  return new Blob([blob], { type: "audio/mpeg" });
+  return response;
 }
 
 // ---------- player ----------
@@ -144,23 +142,103 @@ class Player {
     this.render();
   }
 
+  // A long reply's MP3 takes a minute or more to arrive, so it plays while it downloads, the way ChatGPT's
+  // own Read Aloud does; the whole file is kept once it is in, for seeking anywhere and the download link.
   async load() {
     this.setState("loading");
     try {
-      const blob = await synthesize(this.conversationId, this.messageId);
+      const response = await synthesize(this.conversationId, this.messageId);
       if (this.destroyed) return;
+      const stream = this.stream();
+      const chunks = [];
+      const reader = response.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (this.destroyed) return reader.cancel();
+        if (done) break;
+        chunks.push(value);
+        stream?.push(value);
+      }
+      const blob = new Blob(chunks, { type: "audio/mpeg" });
+      if (!blob.size) throw new Error("Read Aloud returned no audio");
       this.url = URL.createObjectURL(blob);
-      this.audio.src = this.url;
-      this.audio.playbackRate = this.audio.defaultPlaybackRate = settings.rate;
       this.download.href = this.url;
       this.download.download = `chatgpt-${this.messageId.slice(0, 8)}.mp3`;
-      this.setState("ready");
-      if (this.wantsPlay) this.audio.play().catch(() => {});
+      if (stream && !stream.overflowed) {
+        stream.end();
+      } else {
+        // Without the stream, or when the whole file did not fit into it, play the file itself instead.
+        const { currentTime } = this.audio;
+        const playing = stream ? !this.audio.paused : this.wantsPlay;
+        stream?.close();
+        this.audio.src = this.url;
+        this.audio.currentTime = currentTime;
+        this.setState("ready");
+        if (playing) this.audio.play().catch(() => {});
+      }
     } catch (error) {
+      if (this.destroyed) return;
       this.error = error.message || String(error);
       this.setState("error");
     }
     this.wantsPlay = false;
+  }
+
+  // Feeds the MP3 to the audio element as it arrives. Chrome keeps only about 12 MB of audio in such a
+  // stream, so for long replies the part already played is dropped once the limit is hit.
+  stream() {
+    if (!window.MediaSource?.isTypeSupported("audio/mpeg")) return null;
+    const audio = this.audio;
+    const source = new MediaSource();
+    const queue = [];
+    let buffer = null;
+    let ended = false;
+    const state = { overflowed: false };
+    const url = URL.createObjectURL(source);
+
+    const feed = () => {
+      if (!buffer || buffer.updating || source.readyState !== "open") return;
+      if (!queue.length) {
+        if (ended) source.endOfStream();
+        return;
+      }
+      try {
+        buffer.appendBuffer(queue[0]);
+        queue.shift();
+      } catch (error) {
+        if (error.name !== "QuotaExceededError") throw error;
+        state.overflowed = true;
+        const played = audio.currentTime - 10;
+        if (buffer.buffered.length && played > buffer.buffered.start(0) + 1) buffer.remove(0, played);
+        // otherwise wait for playback to move on: timeupdate calls feed again
+      }
+    };
+
+    source.addEventListener("sourceopen", () => {
+      buffer = source.addSourceBuffer("audio/mpeg");
+      buffer.addEventListener("updateend", feed);
+      feed();
+    });
+    audio.addEventListener("timeupdate", feed);
+    audio.src = url;
+    audio.playbackRate = audio.defaultPlaybackRate = settings.rate;
+    this.setState("ready");
+    if (this.wantsPlay) audio.play().catch(() => {});
+
+    return Object.assign(state, {
+      push(chunk) {
+        queue.push(chunk);
+        feed();
+      },
+      end() {
+        ended = true;
+        feed();
+      },
+      close() {
+        audio.removeEventListener("timeupdate", feed);
+        URL.revokeObjectURL(url);
+      },
+    });
   }
 
   toggle() {
@@ -209,14 +287,17 @@ class Player {
     this.button.setAttribute("aria-label", state === "error" ? "Retry" : playing ? "Pause" : "Play");
     this.button.title = state === "error" ? this.error + " — click to retry" : busy ? "Loading audio…" : "";
     this.seek.disabled = state !== "ready";
+    // While a reply still streams in, its length is not known yet: show what has arrived so far.
+    const { buffered } = audio;
+    const length = isFinite(audio.duration) ? audio.duration : buffered.length ? buffered.end(buffered.length - 1) : 0;
     if (state === "ready") {
-      this.seek.max = audio.duration || 1;
+      this.seek.max = length || 1;
       this.seek.value = audio.currentTime;
-      this.time.textContent = `${clock(audio.currentTime)} / ${clock(audio.duration)}`;
+      this.time.textContent = `${clock(audio.currentTime)} / ${clock(length)}${isFinite(audio.duration) ? "" : "…"}`;
     } else {
       this.time.textContent = state === "error" ? "Error" : busy ? "Loading…" : "0:00";
     }
-    this.root.style.setProperty("--cvp-progress", state === "ready" && audio.duration ? audio.currentTime / audio.duration : 0);
+    this.root.style.setProperty("--cvp-progress", state === "ready" && length ? audio.currentTime / length : 0);
   }
 
   destroy() {
@@ -236,13 +317,19 @@ function applyRate(rate) {
 // ---------- page scanning ----------
 
 // ChatGPT's markup changes often, so every lookup tries the current layout first and the older one after.
-const MESSAGE = "[data-chatgpt-selection-message-id], [data-message-author-role='assistant'][data-message-id]";
-const TURN = "[data-talvt-turn-state], article, [data-testid^='conversation-turn']";
-const ACTIONS = ".turn-action-controls";
+const MESSAGE = "[data-chatgpt-selection-message-id], [data-message-author-role='assistant'][data-message-id], " +
+  "[data-message-role='assistant']:is([id], [data-message-id])";
+const ACTIONS = ".turn-action-controls, [data-assistant-message-actions]";
 const READ_ALOUD = /^(read aloud|прочитать вслух|озвучить|vorlesen|lire à voix haute|leer en voz alta)$/i;
 
 function messageId(message) {
-  return message.dataset.chatgptSelectionMessageId || message.dataset.messageId;
+  return message.dataset.chatgptSelectionMessageId || message.dataset.messageId || message.id;
+}
+
+// A role can mark the reply itself, inside the turn that owns its status and buttons.
+function turnOf(node) {
+  return node.closest("[data-talvt-turn-state], article, [data-testid^='conversation-turn']") ||
+    node.closest("[data-message-role='assistant']");
 }
 
 function conversationOf(message) {
@@ -252,12 +339,14 @@ function conversationOf(message) {
 }
 
 function isAssistant(message) {
-  if (message.dataset.messageAuthorRole) return message.dataset.messageAuthorRole === "assistant";
+  const author = message.closest("[data-message-author-role], [data-message-role]");
+  if (author) return (author.dataset.messageAuthorRole || author.dataset.messageRole) === "assistant";
   const unit = message.closest("[data-chatgpt-search-unit-key]");
   return !unit || unit.dataset.chatgptSearchUnitKey.endsWith(":assistant");
 }
 
 function isStreaming(turn, message) {
+  if (message.closest("[data-message-streaming]:not([data-message-streaming='false']), [data-conversation-recovery]")) return true;
   if (turn.dataset.talvtTurnState) return turn.dataset.talvtTurnState !== "complete";
   if (turn.querySelector(".result-streaming, [data-is-streaming='true']")) return true;
   // While a reply is being written the composer shows a stop button; only the last reply can be streaming.
@@ -270,7 +359,7 @@ function scan() {
   const seen = new Set();
   const turns = new Map(); // turn element -> its last assistant message
   for (const message of document.querySelectorAll(MESSAGE)) {
-    if (isAssistant(message)) turns.set(message.closest(TURN) || message.parentElement, message);
+    if (isAssistant(message)) turns.set(turnOf(message) || message.parentElement, message);
   }
   for (const [turn, message] of turns) {
     const id = messageId(message);
@@ -284,8 +373,13 @@ function scan() {
     // Right above the copy / like / read aloud buttons, or right after the text in older layouts.
     // A turn holds the question too, with its own action bar; the reply's bar is the last one.
     const actions = [...turn.querySelectorAll(ACTIONS)].pop();
-    const placed = actions ? player.root.nextElementSibling === actions : player.root.previousElementSibling === message;
-    if (!placed || !player.root.isConnected) actions ? actions.before(player.root) : message.after(player.root);
+    if (actions) {
+      if (player.root.nextElementSibling !== actions) actions.before(player.root);
+    } else if (turn === message) {
+      if (player.root.parentElement !== turn) turn.append(player.root);
+    } else if (player.root.previousElementSibling !== message) {
+      message.after(player.root);
+    }
     seen.add(id);
   }
   for (const [id, player] of players) {
@@ -302,7 +396,7 @@ document.addEventListener(
   (event) => {
     const button = event.target.closest?.("button[aria-label]");
     if (!button || !READ_ALOUD.test(button.getAttribute("aria-label").trim())) return;
-    const turn = button.closest(TURN);
+    const turn = turnOf(button);
     const player = turn && [...players.values()].find((p) => turn.contains(p.root));
     if (!player) return;
     event.preventDefault();
@@ -328,7 +422,15 @@ chrome.storage.sync.get(DEFAULTS).then((stored) => {
     // Ignore our own player updates; react to everything else.
     if (mutations.every((m) => (m.target.nodeType === 1 ? m.target : m.target.parentElement)?.closest(".cvp-player"))) return;
     scheduleScan();
-  }).observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["data-testid", "data-message-id", "data-talvt-turn-state", "data-chatgpt-selection-message-id"] });
+  }).observe(document.body, {
+    childList: true, subtree: true, characterData: true, attributes: true,
+    attributeFilter: [
+      "id", "data-testid", "data-message-id", "data-message-role", "data-message-author-role",
+      "data-message-streaming", "data-conversation-recovery", "data-is-streaming", "data-talvt-turn-state",
+      "data-assistant-message-actions",
+      "data-chatgpt-selection-message-id", "data-chatgpt-selection-conversation-id", "data-chatgpt-search-unit-key",
+    ],
+  });
   scan();
 });
 
