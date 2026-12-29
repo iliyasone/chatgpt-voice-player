@@ -13,8 +13,8 @@ seek and change speed.
 
 - A player under each finished assistant reply: play / pause, seek bar, elapsed and total time.
 - Speed: 1×, 1.25×, 1.5×, 1.75×, 2× — one setting for all replies, remembered.
-- Audio is fetched only when you click Play, then kept for the life of the tab: playing it again
-  plays at once.
+- Audio is fetched only when you click Play and starts playing while it downloads, so long replies
+  start at once too; it is then kept for the life of the tab: playing it again plays at once.
 - ChatGPT's own **Read aloud** button plays and pauses the player of its reply.
 - Starting one reply pauses any other. Media keys (play/pause, ±10 s) work.
 - Download the reply as MP3.

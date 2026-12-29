@@ -80,9 +80,7 @@ async function synthesize(conversationId, messageId) {
     } catch {}
     throw new Error(`Read Aloud failed (${response.status})${detail ? ": " + detail : ""}`);
   }
-  const blob = await response.blob();
-  if (!blob.size) throw new Error("Read Aloud returned no audio");
-  return new Blob([blob], { type: "audio/mpeg" });
+  return response;
 }
 
 // ---------- player ----------
@@ -144,23 +142,103 @@ class Player {
     this.render();
   }
 
+  // A long reply's MP3 takes a minute or more to arrive, so it plays while it downloads, the way ChatGPT's
+  // own Read Aloud does; the whole file is kept once it is in, for seeking anywhere and the download link.
   async load() {
     this.setState("loading");
     try {
-      const blob = await synthesize(this.conversationId, this.messageId);
+      const response = await synthesize(this.conversationId, this.messageId);
       if (this.destroyed) return;
+      const stream = this.stream();
+      const chunks = [];
+      const reader = response.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (this.destroyed) return reader.cancel();
+        if (done) break;
+        chunks.push(value);
+        stream?.push(value);
+      }
+      const blob = new Blob(chunks, { type: "audio/mpeg" });
+      if (!blob.size) throw new Error("Read Aloud returned no audio");
       this.url = URL.createObjectURL(blob);
-      this.audio.src = this.url;
-      this.audio.playbackRate = this.audio.defaultPlaybackRate = settings.rate;
       this.download.href = this.url;
       this.download.download = `chatgpt-${this.messageId.slice(0, 8)}.mp3`;
-      this.setState("ready");
-      if (this.wantsPlay) this.audio.play().catch(() => {});
+      if (stream && !stream.overflowed) {
+        stream.end();
+      } else {
+        // Without the stream, or when the whole file did not fit into it, play the file itself instead.
+        const { currentTime } = this.audio;
+        const playing = stream ? !this.audio.paused : this.wantsPlay;
+        stream?.close();
+        this.audio.src = this.url;
+        this.audio.currentTime = currentTime;
+        this.setState("ready");
+        if (playing) this.audio.play().catch(() => {});
+      }
     } catch (error) {
+      if (this.destroyed) return;
       this.error = error.message || String(error);
       this.setState("error");
     }
     this.wantsPlay = false;
+  }
+
+  // Feeds the MP3 to the audio element as it arrives. Chrome keeps only about 12 MB of audio in such a
+  // stream, so for long replies the part already played is dropped once the limit is hit.
+  stream() {
+    if (!window.MediaSource?.isTypeSupported("audio/mpeg")) return null;
+    const audio = this.audio;
+    const source = new MediaSource();
+    const queue = [];
+    let buffer = null;
+    let ended = false;
+    const state = { overflowed: false };
+    const url = URL.createObjectURL(source);
+
+    const feed = () => {
+      if (!buffer || buffer.updating || source.readyState !== "open") return;
+      if (!queue.length) {
+        if (ended) source.endOfStream();
+        return;
+      }
+      try {
+        buffer.appendBuffer(queue[0]);
+        queue.shift();
+      } catch (error) {
+        if (error.name !== "QuotaExceededError") throw error;
+        state.overflowed = true;
+        const played = audio.currentTime - 10;
+        if (buffer.buffered.length && played > buffer.buffered.start(0) + 1) buffer.remove(0, played);
+        // otherwise wait for playback to move on: timeupdate calls feed again
+      }
+    };
+
+    source.addEventListener("sourceopen", () => {
+      buffer = source.addSourceBuffer("audio/mpeg");
+      buffer.addEventListener("updateend", feed);
+      feed();
+    });
+    audio.addEventListener("timeupdate", feed);
+    audio.src = url;
+    audio.playbackRate = audio.defaultPlaybackRate = settings.rate;
+    this.setState("ready");
+    if (this.wantsPlay) audio.play().catch(() => {});
+
+    return Object.assign(state, {
+      push(chunk) {
+        queue.push(chunk);
+        feed();
+      },
+      end() {
+        ended = true;
+        feed();
+      },
+      close() {
+        audio.removeEventListener("timeupdate", feed);
+        URL.revokeObjectURL(url);
+      },
+    });
   }
 
   toggle() {
@@ -209,14 +287,17 @@ class Player {
     this.button.setAttribute("aria-label", state === "error" ? "Retry" : playing ? "Pause" : "Play");
     this.button.title = state === "error" ? this.error + " — click to retry" : busy ? "Loading audio…" : "";
     this.seek.disabled = state !== "ready";
+    // While a reply still streams in, its length is not known yet: show what has arrived so far.
+    const { buffered } = audio;
+    const length = isFinite(audio.duration) ? audio.duration : buffered.length ? buffered.end(buffered.length - 1) : 0;
     if (state === "ready") {
-      this.seek.max = audio.duration || 1;
+      this.seek.max = length || 1;
       this.seek.value = audio.currentTime;
-      this.time.textContent = `${clock(audio.currentTime)} / ${clock(audio.duration)}`;
+      this.time.textContent = `${clock(audio.currentTime)} / ${clock(length)}${isFinite(audio.duration) ? "" : "…"}`;
     } else {
       this.time.textContent = state === "error" ? "Error" : busy ? "Loading…" : "0:00";
     }
-    this.root.style.setProperty("--cvp-progress", state === "ready" && audio.duration ? audio.currentTime / audio.duration : 0);
+    this.root.style.setProperty("--cvp-progress", state === "ready" && length ? audio.currentTime / length : 0);
   }
 
   destroy() {
